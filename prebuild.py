@@ -1,184 +1,143 @@
-import os
-import re
+import argparse
 import shutil
 import subprocess
-import sys
+import time
+from pathlib import Path
 
 
-# 复制目录
-def copy_dir(src_dir, dst_dir) -> None:
-    if not os.path.isdir(src_dir):
-        return
+def rm_path(file_name, retries=3) -> bool:
+    path = Path(file_name)
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return True
 
-    if not os.path.exists(dst_dir):
-        os.makedirs(dst_dir)
+    if path.is_dir():
+        for i in range(retries):
+            try:
+                shutil.rmtree(file_name)
+                return True
+            except OSError:
+                if i == retries - 1:
+                    return False
+                time.sleep(1)
+        return False
 
-    for item in os.listdir(src_dir):
-        src_item = os.path.join(src_dir, item)
-        dst_item = os.path.join(dst_dir, item)
-
-        if os.path.isdir(src_item):
-            copy_dir(src_item, dst_item)
-        else:
-            shutil.copy2(src_item, dst_item, follow_symlinks=False)
-
-
-# 删除目录
-def rm_dir(dir) -> None:
-    if not os.path.exists(dir):
-        return
-
-    if os.path.isdir(dir):
-        shutil.rmtree(dir)
-    else:
-        os.remove(dir)
+    return False
 
 
-# 创建符号链接指向.so文件
-def create_so_link(dir) -> None:
-    if not os.path.exists(dir):
-        return
+def copy_path(src_path, dst_path) -> bool:
+    src = Path(src_path)
+    dst = Path(dst_path)
 
-    # 查找所有以.so.开头的文件
-    so_files = [
-        f
-        for f in os.listdir(dir)
-        if os.path.isfile(os.path.join(dir, f)) and ".so." in f
-    ]
+    if not src.exists():
+        return True
 
-    # 为每个.so文件创建符号链接
-    for so_file in so_files:
-        last_so_index = so_file.rfind(".so")
-        link_name = so_file[:last_so_index] + ".so"
+    dst.parent.mkdir(parents=True, exist_ok=True)
 
-        if not os.path.isfile(os.path.join(dir, link_name)):
-            subprocess.run(
-                f"cd {dir} && ln -sf {so_file} {link_name}",
-                shell=True,
-            )
-
-
-class Prebuild:
-    __os_name = None
-    __os_version = None
-    __os_arch = None
-    __build_type = "Debug"
-    __trd_dir = None
-    __dep_dir = None
-    __lib_base_dir = None
-
-    def main(self, args) -> None:
-        param_cnt = len(args) - 1
-        if param_cnt < 7:
-            raise SystemExit(f"param cnt={param_cnt} to less")
-
-        # 获取编译模式、依赖路径和库基路径
-        self.__os_name = args[1]
-        self.__os_version = args[2]
-        self.__os_arch = args[3]
-        self.__build_type = args[4]
-        self.__trd_dir = os.path.join(args[5], "3rd")
-        self.__dep_dir = os.path.join(args[6], "dep")
-        self.__lib_base_dir = args[7]
-
-        # 重建依赖目录
-        rm_dir(self.__dep_dir)
-        os.makedirs(self.__dep_dir)
-
-        # 获取库名及其版本
-        if param_cnt >= 8:
-            libs = args[8].strip().split(" ")
-            for i in range(1, len(libs), 2):
-                lib_name = libs[i - 1].strip()
-                lib_version = libs[i].strip()
-                if not lib_name:
-                    continue
-
-                if not self.__copy_lib(lib_name, lib_version):
-                    print(
-                        f"{lib_name} v{lib_version} not found! put {lib_name} in {os.path.join(self.__trd_dir, lib_name)} or {os.path.join(self.__lib_base_dir, lib_name)}"
-                    )
-
-            # 创建符号链接
-            create_so_link(os.path.join(self.__dep_dir, "lib"))
-
-    # 复制库文件及其相关内容
-    def __copy_lib(self, lib_name, lib_version) -> bool:
-        # 先检查3rd文件夹有没有对应的库，如果有，直接退出
-        trd_lib_dir = os.path.join(self.__trd_dir, lib_name)
-        if os.path.exists(trd_lib_dir):
-            # 复制include和lib
-            copy_dir(
-                os.path.join(trd_lib_dir, "include"),
-                os.path.join(self.__dep_dir, "include", lib_name),
-            )
-            copy_dir(
-                os.path.join(trd_lib_dir, "lib"), os.path.join(self.__dep_dir, "lib")
-            )
-            return True
-
-        # 检查库路径有没有对应的库
-        lib_dir = os.path.join(self.__lib_base_dir, lib_name)
-        if not os.path.isdir(lib_dir):
+    if src.is_dir():
+        if dst.exists():
+            if dst.is_dir():
+                for p in src.iterdir():
+                    if not copy_path(p, dst / p.name):
+                        return False
+                return True
             return False
 
-        # 获取版本信息
-        sub_dirs = [
-            d for d in os.listdir(lib_dir) if os.path.isdir(os.path.join(lib_dir, d))
-        ]
+        shutil.copytree(src, dst)
+        return True
 
+    shutil.copy2(src, dst)
+    return True
+
+
+class PrebuildClass:
+    __args = None
+
+    __os_name = None
+    __os_arch = None
+    __dep_dir = None
+    __lib_base_dir = None
+    __libs = None
+
+    def main(self) -> None:
+        self.parse_args()
+
+        rm_path(self.__dep_dir)
+        self.__dep_dir.mkdir(parents=True, exist_ok=True)
+
+        libs = self.__libs.split(" ")
+        for i in range(1, len(libs), 2):
+            lib_name = libs[i - 1].strip()
+            lib_version = libs[i].strip()
+            if not lib_name:
+                continue
+
+            if not self.copy_lib(lib_name, lib_version):
+                print(f"{lib_name} {lib_version} not found!")
+                return
+
+        self.create_so_link()
+
+    def parse_args(self) -> None:
+        parser = argparse.ArgumentParser(description="arg description")
+
+        parser.add_argument("--os_name", required=True)
+        parser.add_argument("--os_arch", required=True)
+        parser.add_argument("--dep_dir", required=True)
+        parser.add_argument("--lib_base_dir", required=True)
+        parser.add_argument("--libs", required=True)
+
+        self.__args = parser.parse_args()
+
+        self.__os_name = self.__args.os_name
+        self.__os_arch = self.__args.os_arch
+        self.__dep_dir = Path(self.__args.dep_dir)
+        self.__lib_base_dir = Path(self.__args.lib_base_dir)
+        self.__libs = self.__args.libs.strip()
+
+    def copy_lib(self, lib_name: str, lib_version: str) -> bool:
+        lib_dir = self.__lib_base_dir / lib_name
+        if not lib_dir.is_dir():
+            print(f"{lib_name} not found!")
+            return False
+
+        sub_dirs = [p for p in lib_dir.iterdir() if p.is_dir()]
         if not sub_dirs:
             print(f"{lib_name} versions not found!")
             return False
 
-        # 选择最新版本的库
-        choose_version_dir = max(sub_dirs)
-        choose_version = re.sub(r"^[^0-9]+", "", choose_version_dir)
-
-        # 最新的版本低于要求的版本，报错
-        if choose_version < lib_version:
-            print(f"{lib_name} max version={choose_version} < {lib_version}!")
-            return False
-
-        # 打印最终选择的版本
+        choose_version_dir = max(
+            sub_dirs, key=lambda p: tuple(map(int, p.name.split(".")))
+        )
+        choose_version = choose_version_dir.name
         print(f"{lib_name} {lib_version} => choose {choose_version}")
 
-        lib_os_version_dir = os.path.join(
-            lib_dir, choose_version_dir, self.__os_name
-        )
-        lib_debug_dir = os.path.join(lib_os_version_dir, self.__os_arch)
-        lib_debug_dir_exist = os.path.isdir(lib_debug_dir)
-        lib_release_dir = os.path.join(
-            lib_os_version_dir, f"{self.__os_arch}_release"
-        )
-        lib_release_dir_exist = os.path.isdir(lib_release_dir)
-
-        # 没有lib文件，可能是纯头文件库，直接返回True
-        if not lib_debug_dir_exist and not lib_release_dir_exist:
-            return True
-
-        lib_os_arch_dir = None
-        if self.__build_type == "Release":
-            lib_os_arch_dir = (
-                lib_release_dir if lib_release_dir_exist else lib_debug_dir
-            )
-        else:
-            lib_os_arch_dir = (
-                lib_debug_dir if lib_debug_dir_exist else lib_release_dir
-            )
-
-        # 复制include和lib
-        copy_dir(
-            os.path.join(lib_os_arch_dir, "include"),
-            os.path.join(self.__dep_dir, "include", lib_name),
-        )
-        copy_dir(
-            os.path.join(lib_os_arch_dir, "lib"), os.path.join(self.__dep_dir, "lib")
-        )
+        choose_os_arch_dir = choose_version_dir / self.__os_name / self.__os_arch
+        copy_path(choose_os_arch_dir / "include", self.__dep_dir / "include" / lib_name)
+        copy_path(choose_os_arch_dir / "lib", self.__dep_dir / "lib")
         return True
 
+    def create_so_link(self) -> None:
+        dep_lib_dir = self.__dep_dir / "lib"
+        if not dep_lib_dir.is_dir():
+            return
 
-# 程序入口
+        so_file_names = [
+            p.name for p in dep_lib_dir.iterdir() if p.is_file() and ".so." in p.name
+        ]
+
+        for so_file_name in so_file_names:
+            last_so_index = so_file_name.rfind(".so")
+            link_name = so_file_name[:last_so_index] + ".so"
+
+            rm_path(dep_lib_dir / link_name)
+            subprocess.run(
+                f"cd {dep_lib_dir} && ln -sf {so_file_name} {link_name}",
+                check=False,
+                shell=True,
+            )
+
+
 if __name__ == "__main__":
-    prebuild = Prebuild()
-    prebuild.main(sys.argv)
+    h = PrebuildClass()
+    h.main()
